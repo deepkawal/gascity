@@ -395,7 +395,7 @@ func copyOrMergeFile(src, dst string, merge, wrapBareHooks bool) error {
 		return fmt.Errorf("creating parent for %q: %w", dst, err)
 	}
 	// Preserve the destination file's permissions.
-	return os.WriteFile(dst, merged, dstInfo.Mode().Perm())
+	return publish(sinkMerge, dst, merged, dstInfo.Mode().Perm())
 }
 
 // createCanonicalSettingsFile writes dst from src's canonicalized JSON. For
@@ -422,7 +422,7 @@ func createCanonicalSettingsFile(src, dst string, wrapBareHooks bool) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return fmt.Errorf("creating parent for %q: %w", dst, err)
 	}
-	return os.WriteFile(dst, out, info.Mode().Perm())
+	return publish(sinkCanonicalCreate, dst, out, info.Mode().Perm())
 }
 
 func copyCanonicalJSONFile(src, dst string) error {
@@ -441,7 +441,7 @@ func copyCanonicalJSONFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return fmt.Errorf("creating parent for %q: %w", dst, err)
 	}
-	return os.WriteFile(dst, canonical, info.Mode().Perm()|0o200)
+	return publish(sinkCanonicalCopy, dst, canonical, info.Mode().Perm()|0o200)
 }
 
 // copyFile copies a single file preserving permissions.
@@ -462,18 +462,15 @@ func copyFile(src, dst string) error {
 		return fmt.Errorf("stat %q: %w", src, err)
 	}
 
+	// The whole source is read before publication, so a failed read never
+	// reaches the destination.
+	data, err := io.ReadAll(srcFile)
+	if err != nil {
+		return fmt.Errorf("copying %q → %q: %w", src, dst, err)
+	}
+
 	// Remote build workers materialize action inputs read-only; copies made
 	// for later in-place editing (gc init over an example template) must be
 	// owner-writable regardless of the source mode.
-	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm()|0o200)
-	if err != nil {
-		return fmt.Errorf("creating %q: %w", dst, err)
-	}
-
-	if _, err := io.Copy(dstFile, srcFile); err != nil {
-		closeErr := dstFile.Close()
-		_ = closeErr
-		return fmt.Errorf("copying %q → %q: %w", src, dst, err)
-	}
-	return dstFile.Close()
+	return publish(sinkPlainCopy, dst, data, info.Mode().Perm()|0o200)
 }

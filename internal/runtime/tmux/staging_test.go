@@ -110,3 +110,42 @@ func writeTmuxScaffoldFixture(t *testing.T, path, content string) {
 		t.Fatalf("WriteFile(%q): %v", path, err)
 	}
 }
+
+// TestStageStartFilesDiscardsCopyFilesPublicationFailure pins the CopyFiles
+// loop's severity for a file that cannot be published (MEAL-ADR-100017): the
+// result is discarded and the previous destination stays.
+func TestStageStartFilesDiscardsCopyFilesPublicationFailure(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not restrict the superuser")
+	}
+
+	src := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(src, []byte("new"), 0o644); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	workDir := t.TempDir()
+	relDst := filepath.Join("locked", "notes.txt")
+	dst := filepath.Join(workDir, relDst)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatalf("mkdir destination dir: %v", err)
+	}
+	if err := os.WriteFile(dst, []byte("old"), 0o644); err != nil {
+		t.Fatalf("write destination: %v", err)
+	}
+	if err := os.Chmod(filepath.Dir(dst), 0o555); err != nil {
+		t.Fatalf("chmod destination dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(dst), 0o755) })
+
+	err := stageStartFiles(runtime.Config{
+		WorkDir:   workDir,
+		CopyFiles: []runtime.CopyEntry{{Src: src, RelDst: relDst}},
+	}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("stageStartFiles error = %v, want the CopyFiles failure discarded", err)
+	}
+	if data, err := os.ReadFile(dst); err != nil || string(data) != "old" {
+		t.Errorf("destination = %q, %v; want the previous content", data, err)
+	}
+}

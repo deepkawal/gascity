@@ -244,3 +244,70 @@ type failingWriter struct{}
 func (failingWriter) Write([]byte) (int, error) {
 	return 0, errors.New("writer unavailable")
 }
+
+// TestStagingCallersClassifyPublicationFailure pins how each staging caller
+// treats an overlay file that cannot be published (MEAL-ADR-100017): a
+// destination in a read-only directory cannot be replaced, and the callers
+// keep the severities they had for any other per-file failure.
+func TestStagingCallersClassifyPublicationFailure(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("permission bits do not restrict the superuser")
+	}
+
+	rel := filepath.Join("locked", "notes.txt")
+	universal := t.TempDir()
+	perProvider := t.TempDir()
+	for _, path := range []string{
+		filepath.Join(universal, rel),
+		filepath.Join(perProvider, "per-provider", "claude", rel),
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir overlay dir: %v", err)
+		}
+		if err := os.WriteFile(path, []byte("new"), 0o644); err != nil {
+			t.Fatalf("write overlay file: %v", err)
+		}
+	}
+
+	workDir := t.TempDir()
+	dst := filepath.Join(workDir, rel)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatalf("mkdir destination dir: %v", err)
+	}
+	if err := os.WriteFile(dst, []byte("old"), 0o644); err != nil {
+		t.Fatalf("write destination: %v", err)
+	}
+	if err := os.Chmod(filepath.Dir(dst), 0o555); err != nil {
+		t.Fatalf("chmod destination dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(dst), 0o755) })
+
+	const wantErr = "plain copy: publishing"
+	fatal := map[string]func() error{
+		"StageProviderOverlayDir universal file": func() error {
+			return StageProviderOverlayDir(universal, workDir, nil, &bytes.Buffer{})
+		},
+		"StageProviderOverlayDir per-provider file": func() error {
+			return StageProviderOverlayDir(perProvider, workDir, []string{"claude"}, &bytes.Buffer{})
+		},
+		"StageWorkDir": func() error {
+			return StageWorkDir(workDir, universal, nil)
+		},
+		"StagePath": func() error {
+			return StagePath(filepath.Join(universal, rel), dst)
+		},
+	}
+	for name, stage := range fatal {
+		if err := stage(); err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("%s error = %v, want a fatal %q", name, err, wantErr)
+		}
+	}
+	if err := StageDir(universal, workDir); err != nil {
+		t.Errorf("StageDir error = %v, want nil: best-effort staging continues", err)
+	}
+
+	if data, err := os.ReadFile(dst); err != nil || string(data) != "old" {
+		t.Errorf("destination = %q, %v; want the previous content", data, err)
+	}
+}

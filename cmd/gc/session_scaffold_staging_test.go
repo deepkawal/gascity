@@ -1,10 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -137,6 +139,105 @@ func TestPrepareStartCandidateStagesScaffoldInResolvedTaskWorkDirWhenCWDIsShared
 		t.Fatalf("shared cwd contains stray bead-slug scaffold directory %q; scaffold must stay under %q", leakedWorkDir, targetWorkDir)
 	} else if !os.IsNotExist(err) {
 		t.Fatalf("stat leaked workdir %q: %v", leakedWorkDir, err)
+	}
+}
+
+// TestStageSessionWorkDirConcurrentPooledStartsShareCompleteClaudeSettings
+// reproduces pooled session starts that share one work directory
+// (MEAL-ADR-100017): every start stages the same provider settings file, and a
+// session reading it while another start stages must see the whole file.
+func TestStageSessionWorkDirConcurrentPooledStartsShareCompleteClaudeSettings(t *testing.T) {
+	const (
+		pooledStarts = 16
+		readers      = 16
+		cycles       = 100
+	)
+	root := t.TempDir()
+	packOverlay := filepath.Join(root, "packs", "core", "overlay")
+	writeScaffoldFixture(t, filepath.Join(packOverlay, "per-provider", "claude", ".claude", "settings.json"),
+		`{"enabledPlugins":{"example@example":true},"permissions":{"allow":["Bash(gc:*)"]}}`+"\n")
+	configFor := func(workDir string) runtime.Config {
+		return runtime.Config{WorkDir: workDir, ProviderName: "claude", PackOverlayDirs: []string{packOverlay}}
+	}
+
+	// One uncontended start gives the bytes every pooled start must leave.
+	reference := filepath.Join(root, "reference")
+	if err := runtime.StageSessionWorkDir(configFor(reference)); err != nil {
+		t.Fatalf("StageSessionWorkDir(reference): %v", err)
+	}
+	want, err := os.ReadFile(filepath.Join(reference, ".claude", "settings.json"))
+	if err != nil {
+		t.Fatalf("reading reference settings: %v", err)
+	}
+	if !strings.Contains(string(want), "example@example") {
+		t.Fatalf("reference settings = %q, want the staged plugin entry", want)
+	}
+
+	workDir := filepath.Join(root, "pooled")
+	settings := filepath.Join(workDir, ".claude", "settings.json")
+	var (
+		mu        sync.Mutex
+		incorrect []string
+		complete  int
+		done      = make(chan struct{})
+		readersWG sync.WaitGroup
+	)
+	report := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(incorrect) < 5 {
+			incorrect = append(incorrect, fmt.Sprintf(format, args...))
+		}
+	}
+	for range readers {
+		readersWG.Add(1)
+		go func() {
+			defer readersWG.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				data, err := os.ReadFile(settings)
+				switch {
+				case os.IsNotExist(err):
+				case err != nil:
+					report("read error: %v", err)
+				case string(data) != string(want):
+					report("read %d bytes %q", len(data), data)
+				default:
+					mu.Lock()
+					complete++
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for cycle := range cycles {
+		var starts sync.WaitGroup
+		for start := range pooledStarts {
+			starts.Add(1)
+			go func() {
+				defer starts.Done()
+				if err := runtime.StageSessionWorkDir(configFor(workDir)); err != nil {
+					report("cycle %d start %d: %v", cycle, start, err)
+				}
+			}()
+		}
+		starts.Wait()
+		if data, err := os.ReadFile(settings); err != nil || string(data) != string(want) {
+			report("cycle %d: settings after the starts = %q, %v", cycle, data, err)
+		}
+	}
+	close(done)
+	readersWG.Wait()
+
+	if len(incorrect) > 0 {
+		t.Fatalf("pooled starts exposed incomplete settings (%d complete reads); first: %s", complete, strings.Join(incorrect, "; "))
+	}
+	if complete == 0 {
+		t.Fatal("no reader observed the settings file while starts were staging")
 	}
 }
 

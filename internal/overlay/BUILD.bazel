@@ -6,9 +6,11 @@ go_library(
         "lint.go",
         "merge.go",
         "overlay.go",
+        "publish.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/overlay",
     visibility = ["//:__subpackages__"],
+    deps = ["//internal/fsys"],
 )
 
 go_test(
@@ -18,11 +20,17 @@ go_test(
         "merge_test.go",
         "overlay_test.go",
         "per_provider_test.go",
+        "publish_concurrency_test.go",
+        "publish_guard_test.go",
+        "publish_test.go",
         "skip_mergeable_test.go",
         "testenv_import_test.go",
     ],
     embed = [":overlay"],
-    deps = ["//internal/testenv"],
+    deps = [
+        "//internal/fsys",
+        "//internal/testenv",
+    ],
 )
 
 # --- bazel_repo_srcs (managed by tools/bazel/repo_tree.py) ---
